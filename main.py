@@ -2,13 +2,22 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
 import vlc
+import gc
+
+from demucs_onnx import separate, separate_stem # separate() separa tudo em um unico processo, separe_stem() processa acada stem separadamente, mitigando pcios de RAM
+#from audio_separator.separator import Separator
 
 import librosa
 import soundfile as sf
 import numpy as np
 
+DEMUCS_SR = 44100 # demucs refatora o sr para 44.1 KHz durante o processamento. para evitar bugs com o sr original das musicas, melhor manter fixo
+
 MUSIC_FOLD = Path("musics")
 SUPPORTED_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
+
+MODEL_CACHE_DIR = Path(".model_cache")
+MODEL_CACHE_DIR.mkdir(exist_ok=True)
 
 def list_musics(fold: Path = MUSIC_FOLD) -> list[Path]: # retorna uma lista com as musicas disponiveis dentro da pasta
     if not fold.exists():
@@ -76,28 +85,26 @@ def show_audio_info(y: np.ndarray, sr: int, path: Path) -> None:
     else:
         n_channels, n_samples = y.shape[0], y.shape[1] #normaliza shapes
         
-    duracao = n_samples / sr
-    minutos, segundos = int(duracao // 60), duracao % 60
-    canais_desc = {1: "mono", 2: "estéreo"}.get(n_channels, f"{n_channels} canais")
+    duration = n_samples / sr
+    minutes, seconds = int(duration // 60), duration % 60
+    channels_desc = {1: "mono", 2: "estéreo"}.get(n_channels, f"{n_channels} canais")
 
     print(" INFORMAÇÕES DO ÁUDIO")
     print("=" * 50)
     print(f"Arquivo: {path.name}")
     print(f"Formato: {format}")
     print(f"Sample rate: {sr} Hz")
-    print(f"Canais: {n_channels} ({canais_desc})")
+    print(f"Canais: {n_channels} ({channels_desc})")
     print(f"Amostras: {n_samples:,}")
-    print(f"Duração: {duracao:.2f}s ({minutos}m {segundos:.0f}s)")
+    print(f"Duração: {duration:.2f}s ({minutes}m {seconds:.0f}s)")
     print(f"Bit depth: {bit_depth}")
     print("=" * 50)
-    
+
 class AudioPlayer:
-    """
-    Player baseado em libVLC.
-    - Play/Pause nativos
-    - Seek preciso via player.set_time(ms)
-    - Fechar a janela encerra o áudio imediatamente
-    """
+    #Player baseado em libVLC.
+    #- Play/Pause nativos
+    #- Seek preciso via player.set_time(ms)
+    #- Fechar a janela encerra o áudio imediatamente
 
     def __init__(self, y: np.ndarray, sr: int, title: str = "Player"):
         import tempfile, soundfile as sf
@@ -161,11 +168,11 @@ class AudioPlayer:
         if self._player.is_playing():
             self._player.pause()
             self._is_playing = False
-            self.btn.config(text="▶  Play")
+            self.btn.config(text="Play")
         else:
             self._player.play()
             self._is_playing = True
-            self.btn.config(text="❚❚  Pause")
+            self.btn.config(text="Pause")
 
     def _on_slider_release(self, _event) -> None:
         if self._ignore_slider:
@@ -216,24 +223,144 @@ def ask_to_play(y: np.ndarray, sr: int, title: str = "Player") -> None:
     if resp in ("s", "sim", "y", "yes"):
         AudioPlayer(y, sr, title=title).show()
 
+"""def separate_stems_onnx(path: Path) -> dict[str, np.ndarray] | None: # separa o audio em 4 faixas usando htdemucs_ft
+    print(f"\nSeparando stems de {path.name}") # Na primeira execução, os modelos serão baixados automaticamente (~1.26GB)
+    
+    try:
+        stems = separate(
+            input=str(path),
+            model="htdemucs_ft", # htdemucs_ft é o padrão, esta explicito por motivos didativos
+            providers="auto", # seleciona melhor opção (CPU, CUDA, outros...) automaticamente
+            cache_dir=str(MODEL_CACHE_DIR),
+            verbose=True,
+        )
+    except Exception as e:
+        print(f"Erro na separação: {e}")
+        return None
+    
+    print("Separação concluída!")
+    return stems"""
+    
+def separate_stems_sequentially(path: Path, output_path: Path) -> bool:
+    stems_names = ["drums", "bass", "other", "vocals"]
+    output_path.mkdir(exist_ok=True)
+    
+    for stem_name in stems_names:
+        print(f"\nSeparando '{stem_name}'...")
+        
+        try:
+            audio_stem = separate_stem(
+                input=str(path),
+                stem=stem_name,
+                cache_dir=str(MODEL_CACHE_DIR),
+                # providers="auto", # ja é o padrao
+            )
+        except Exception as e:
+            print(f"Falha ao separar '{stem_name}': {e}")
+            return False
+
+        stem_path = output_path / f"{stem_name}.wav"
+        
+        sf.write(stem_path, audio_stem.T, DEMUCS_SR) 
+        print(f"  -> Salvo em: {stem_path}")
+
+        del audio_stem
+        gc.collect()
+
+    print("\nStems salvos!")
+    return True
+
+def stems_exist(pasta: Path) -> bool: #Verifica se todos os 4 stems esperados já estao salvos em disco
+    if not pasta.exists():
+        return False
+    
+    expected = ["drums", "bass", "other", "vocals"]
+    
+    return all(
+        (pasta / f"{s}.wav").exists() and (pasta / f"{s}.wav").stat().st_size > 0
+        for s in expected
+    )
+
+def list_stems(fold: Path) -> list[Path]:
+    if not fold.exists():
+        print(f"Pasta de stems '{fold}' não encontrada.")
+        return []
+    
+    return sorted(fold.glob("*.wav"))
+
+def choose_stem(stems: list[Path]) -> Path | None:
+    if not stems:
+        print("Nenhum stem disponível.")
+        return None
+
+    print("\nStems disponíveis:\n")
+    for i, arq in enumerate(stems, start=1):
+        print(f"  [{i}] {arq.stem}") 
+    print("  [0] Voltar")
+
+    while True:
+        number = input("\nEscolha o número do stem: ").strip()
+        if number == "0":
+            return None
+        
+        if number.isdigit():
+            idx = int(number)
+            if 1 <= idx <= len(stems):
+                return stems[idx - 1]
+            
+        print(f"Opção inválida. Digite entre 0 e {len(stems)}.")
+
 def main() -> None:
     files = list_musics()
-    musicChoose = choose_music(files)
+    music_choosen = choose_music(files)
     
-    if musicChoose is None:
+    if music_choosen is None:
         return
 
-    tamanho_mb = musicChoose.stat().st_size / (1024 * 1024)
+    size_mb = music_choosen.stat().st_size / (1024 * 1024)
     print("\nMúsica selecionada com sucesso!")
-    print(f"Nome: {musicChoose.name}")
-    print(f"Tamanho: {tamanho_mb:.2f} MB")
+    print(f"Nome: {music_choosen.name}")
+    print(f"Tamanho: {size_mb:.2f} MB")
     
-    y, sr = load_audio(musicChoose)
+    y, sr = load_audio(music_choosen)
     if y is None:
         return
 
-    show_audio_info(y, sr, musicChoose)
-    ask_to_play(y, sr, title=musicChoose.name)
+    show_audio_info(y, sr, music_choosen)
+    
+    resp = input("\nDeseja separar os stems desta música? [s/N]: ").strip().lower()
+    
+    if resp in ("s", "sim", "y"):
+        output_path = Path(f"{music_choosen.stem}_stems")
+
+        if stems_exist(output_path):
+            print(f"\nStems já existem em '{output_path}'.")
+            resp_reproc = input("Reprocessar (sobrescreve os arquivos)? [s/N]: ").strip().lower()
+            reprocess = resp_reproc in ("s", "sim", "y")
+        else:
+            reprocess = True
+
+        if reprocess:
+            sucess = separate_stems_sequentially(music_choosen, output_path)
+            
+            if not sucess:
+                print("Falha na separação")
+                return
+            
+        else:
+            print("Usando stems existentes.")
+
+        available_stems = list_stems(output_path)
+        stem_choosen = choose_stem(available_stems)
+
+        if stem_choosen is not None:
+            print(f"\nCarregando stem '{stem_choosen.stem}'...")
+            audio_stem, sr_stem = sf.read(stem_choosen, always_2d=True)
+            AudioPlayer(audio_stem.T, sr_stem, title=stem_choosen.stem).show()
+        else:
+            print("Nenhum stem selecionado.")
+    else:
+        ask_to_play(y, sr, title=music_choosen.name)
     
 if __name__ == "__main__":
     main()
