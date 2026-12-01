@@ -4,8 +4,11 @@ from tkinter import ttk
 import vlc
 import gc
 
-from demucs_onnx import separate, separate_stem # separate() separa tudo em um unico processo, separe_stem() processa acada stem separadamente, mitigando pcios de RAM
-#from audio_separator.separator import Separator
+import static_ffmpeg
+static_ffmpeg.add_paths()
+
+from audio_separator.separator import Separator
+from demucs_onnx import separate, separate_stem # separate() separa tudo em um unico processo, separe_stem() processa acada stem separadamente, mitigando picos de RAM
 
 import librosa
 import soundfile as sf
@@ -13,21 +16,21 @@ import numpy as np
 
 DEMUCS_SR = 44100 # demucs refatora o sr para 44.1 KHz durante o processamento. para evitar bugs com o sr original das musicas, melhor manter fixo
 
-MUSIC_FOLD = Path("musics")
 SUPPORTED_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
+
+MUSIC_FOLD = Path("musics")
+MUSIC_FOLD.mkdir(parents=True, exist_ok=True)
+
+STEMS_FOLD = Path("stems")
+STEMS_FOLD.mkdir(exist_ok=True)
 
 MODEL_CACHE_DIR = Path(".model_cache")
 MODEL_CACHE_DIR.mkdir(exist_ok=True)
 
-def list_musics(fold: Path = MUSIC_FOLD) -> list[Path]: # retorna uma lista com as musicas disponiveis dentro da pasta
-    if not fold.exists():
-        fold.mkdir(parents=True, exist_ok=True) # cria pasta caso nao exista
-        print(f"Pasta {fold} criada!")
-        
-        return []
+def list_musics() -> list[Path]: # retorna uma lista com as musicas disponiveis dentro da pasta
     
     files = sorted(
-        f for f in fold.iterdir() # itera sobre a pasta
+        f for f in MUSIC_FOLD.iterdir() # itera sobre a pasta
         if f.is_file() and f.suffix.lower() in SUPPORTED_EXTENSIONS # checa se é um arquivo das extensões suportadas
     )
     
@@ -223,13 +226,14 @@ def ask_to_play(y: np.ndarray, sr: int, title: str = "Player") -> None:
     if resp in ("s", "sim", "y", "yes"):
         AudioPlayer(y, sr, title=title).show()
 
-"""def separate_stems_onnx(path: Path) -> dict[str, np.ndarray] | None: # separa o audio em 4 faixas usando htdemucs_ft
+def separate_stems_onnx(path: Path, output_path: Path) -> dict[str, np.ndarray] | None: # separa o audio em 4 faixas
     print(f"\nSeparando stems de {path.name}") # Na primeira execução, os modelos serão baixados automaticamente (~1.26GB)
+    output_path.mkdir(parents=True, exist_ok=True)
     
     try:
         stems = separate(
             input=str(path),
-            model="htdemucs_ft", # htdemucs_ft é o padrão, esta explicito por motivos didativos
+            model="htdemucs", # htdemucs_ft é o padrão
             providers="auto", # seleciona melhor opção (CPU, CUDA, outros...) automaticamente
             cache_dir=str(MODEL_CACHE_DIR),
             verbose=True,
@@ -238,36 +242,16 @@ def ask_to_play(y: np.ndarray, sr: int, title: str = "Player") -> None:
         print(f"Erro na separação: {e}")
         return None
     
+    if not stems:
+        print("Nenhum stem foi gerado.")
+        return False
+
+    for name, audio in stems.items():
+        stem_path = output_path / f"{name}.wav"
+        sf.write(stem_path, audio.T, DEMUCS_SR)
+        print(f"  - Stem '{name}' salvo em: {stem_path}")
+
     print("Separação concluída!")
-    return stems"""
-    
-def separate_stems_sequentially(path: Path, output_path: Path) -> bool:
-    stems_names = ["drums", "bass", "other", "vocals"]
-    output_path.mkdir(exist_ok=True)
-    
-    for stem_name in stems_names:
-        print(f"\nSeparando '{stem_name}'...")
-        
-        try:
-            audio_stem = separate_stem(
-                input=str(path),
-                stem=stem_name,
-                cache_dir=str(MODEL_CACHE_DIR),
-                # providers="auto", # ja é o padrao
-            )
-        except Exception as e:
-            print(f"Falha ao separar '{stem_name}': {e}")
-            return False
-
-        stem_path = output_path / f"{stem_name}.wav"
-        
-        sf.write(stem_path, audio_stem.T, DEMUCS_SR) 
-        print(f"  -> Salvo em: {stem_path}")
-
-        del audio_stem
-        gc.collect()
-
-    print("\nStems salvos!")
     return True
 
 def stems_exist(pasta: Path) -> bool: #Verifica se todos os 4 stems esperados já estao salvos em disco
@@ -331,7 +315,7 @@ def main() -> None:
     resp = input("\nDeseja separar os stems desta música? [s/N]: ").strip().lower()
     
     if resp in ("s", "sim", "y"):
-        output_path = Path(f"{music_choosen.stem}_stems")
+        output_path = STEMS_FOLD / music_choosen.stem
 
         if stems_exist(output_path):
             print(f"\nStems já existem em '{output_path}'.")
@@ -341,12 +325,10 @@ def main() -> None:
             reprocess = True
 
         if reprocess:
-            sucess = separate_stems_sequentially(music_choosen, output_path)
-            
-            if not sucess:
+            success = separate_stems_onnx(music_choosen, output_path)
+            if not success:
                 print("Falha na separação")
                 return
-            
         else:
             print("Usando stems existentes.")
 

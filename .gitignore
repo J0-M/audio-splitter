@@ -225,7 +225,7 @@ __marimo__/
 ############
 
 musics/*
-*_stems/
+stems/*
 .model_cache/
 
 *.wav
