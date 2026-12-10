@@ -10,9 +10,13 @@ static_ffmpeg.add_paths()
 from audio_separator.separator import Separator
 from demucs_onnx import separate, separate_stem # separate() separa tudo em um unico processo, separe_stem() processa acada stem separadamente, mitigando picos de RAM
 
+from scipy.signal import butter, sosfilt
+
 import librosa
 import soundfile as sf
 import numpy as np
+
+from datetime import datetime
 
 DEMUCS_SR = 44100 # demucs refatora o sr para 44.1 KHz durante o processamento. para evitar bugs com o sr original das musicas, melhor manter fixo
 
@@ -26,6 +30,11 @@ STEMS_FOLD.mkdir(exist_ok=True)
 
 MODEL_CACHE_DIR = Path(".model_cache")
 MODEL_CACHE_DIR.mkdir(exist_ok=True)
+
+VOCAL_INSTRUMENTAL_MODEL = "UVR-MDX-NET-Inst_HQ_3.onnx"
+BASS_SPECIALIST_MODEL = "kuielab_a_bass.onnx"
+DEMUCS_MODEL = "htdemucs.yaml"
+DEMUCS_PARAMS_QUALITY = {"shifts": 2, "overlap": 0.5}
 
 def list_musics() -> list[Path]: # retorna uma lista com as musicas disponiveis dentro da pasta
     
@@ -226,7 +235,7 @@ def ask_to_play(y: np.ndarray, sr: int, title: str = "Player") -> None:
     if resp in ("s", "sim", "y", "yes"):
         AudioPlayer(y, sr, title=title).show()
 
-def separate_stems_onnx(path: Path, output_path: Path) -> dict[str, np.ndarray] | None: # separa o audio em 4 faixas
+"""def separate_stems_onnx(path: Path, output_path: Path) -> dict[str, np.ndarray] | None: # separa o audio em 4 faixas
     print(f"\nSeparando stems de {path.name}") # Na primeira execução, os modelos serão baixados automaticamente (~1.26GB)
     output_path.mkdir(parents=True, exist_ok=True)
     
@@ -252,6 +261,75 @@ def separate_stems_onnx(path: Path, output_path: Path) -> dict[str, np.ndarray] 
         print(f"  - Stem '{name}' salvo em: {stem_path}")
 
     print("Separação concluída!")
+    return True"""
+
+def _run_separator_on_file(input_path: Path, output_path: Path, model_filename: str, demucs_params: dict | None = None,) -> list[Path]: # evoca separador sobre um arquivo
+    sep_kwargs = {
+        "output_dir": str(output_path),
+        "output_format": "WAV",
+        "model_file_dir": str(MODEL_CACHE_DIR),
+    }
+    
+    if demucs_params:
+        sep_kwargs["demucs_params"] = demucs_params
+
+    separator = Separator(**sep_kwargs)
+    
+    try:
+        separator.load_model(model_filename=model_filename)
+        raw_outputs = separator.separate(str(input_path))
+        
+        resolved: list[Path] = []
+        
+        for f in raw_outputs:
+            p = Path(f)
+            if not p.exists() and not p.is_absolute():
+                candidate = output_path / p.name
+                if candidate.exists():
+                    p = candidate
+            resolved.append(p)
+            
+        return resolved
+
+    finally:
+        del separator
+        gc.collect()
+
+def _find_output_by_keyword(outputs: list[Path], keyword: str) -> Path | None: # acha arquivo pelo nome
+    kw = keyword.lower()
+    for f in outputs:
+        if kw in f.stem.lower():
+            return f
+    return None
+
+def _safe_unlink(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f"Erro: não foi possível remover '{path}': {e}")
+
+def _sum_audio_files(base_file: Path, add_file: Path, output_file: Path, sr: int) -> bool: # soma dois WAVs com mesmo número de amostras, evitando clipping
+    try:
+        base, _ = sf.read(base_file, always_2d=True)
+        add, _ = sf.read(add_file, always_2d=True)
+    except Exception as e:
+        print(f"Erro ao ler arquivos para soma: {e}")
+        return False
+
+    if base.shape[0] != add.shape[0]:
+        print(f"  -> Tamanhos diferentes ({add.shape[0]} vs {base.shape[0]}).")
+        return False
+
+    combined = base + add
+    peak = float(np.max(np.abs(combined)))
+    if peak > 1.0:
+        combined = combined / peak * 0.99
+
+    sf.write(output_file, combined, sr)
     return True
 
 def stems_exist(pasta: Path) -> bool: #Verifica se todos os 4 stems esperados já estao salvos em disco
@@ -293,6 +371,126 @@ def choose_stem(stems: list[Path]) -> Path | None:
                 return stems[idx - 1]
             
         print(f"Opção inválida. Digite entre 0 e {len(stems)}.")
+    
+def apply_filters(output_path: Path) -> None:
+    filtros = {
+        "other.wav": ("highpass", 100, 12),
+        "bass.wav": ("lowpass", 280, 12),   # ajuste conforme o timbre do baixo
+        "vocals.wav": ("highpass", 90, 12),
+    }
+    
+    for filename, (tipo, cutoff, order) in filtros.items():
+        fpath = output_path / filename
+        if not fpath.exists():
+            continue
+
+        data, sr = sf.read(fpath, always_2d=True)
+        nyq = 0.5 * sr
+        normalized_cutoff = cutoff / nyq
+
+        if tipo == "highpass":
+            sos = butter(order, normalized_cutoff, btype="highpass", output="sos")
+        else:
+            sos = butter(order, normalized_cutoff, btype="lowpass", output="sos")
+
+        filtered = np.zeros_like(data)
+        for ch in range(data.shape[1]):
+            filtered[:, ch] = sosfilt(sos, data[:, ch])
+
+        sf.write(fpath, filtered, sr)
+        print(f"  -> '{filename}': {tipo} @ {cutoff} Hz ({order} dB/oct)")
+
+    print("[Filtros] Concluído.")
+
+def isolate_vocals(audio_path: Path, output_path: Path) -> tuple[Path | None, Path | None]: #etapa 1: isola vocais
+    print("Etapa 1 - Isolando vocais com MDX-Net")
+    
+    outputs = _run_separator_on_file(audio_path, output_path, VOCAL_INSTRUMENTAL_MODEL)
+    vocals = _find_output_by_keyword(outputs, "vocal")
+    instrumental = _find_output_by_keyword(outputs, "instrumental")
+    
+    return vocals, instrumental
+
+def split_instrumental(instrumental_path: Path, output_path: Path) -> list[Path]: # etapa 2: Demucs separa o instrumental em drums/bass/other
+    print("Etapa 2 - Separando instrumentos com Demucs")
+    
+    return _run_separator_on_file(instrumental_path, output_path, DEMUCS_MODEL, DEMUCS_PARAMS_QUALITY)
+
+def stage_recover_bass_from_other(output_path: Path) -> bool: # recupera baixo residual de 'other' e soma ao 'bass'
+    other_file = output_path / "other.wav"
+    bass_file  = output_path / "bass.wav"
+
+    if not other_file.exists() or not bass_file.exists():
+        print("'other.wav' ou 'bass.wav' ausentes. Pulando.")
+        return False
+
+    print("\nRecuperando baixo residual do 'other'...")
+    try:
+        outputs = _run_separator_on_file(other_file, output_path, BASS_SPECIALIST_MODEL)
+    except Exception as e:
+        print(f"Falha: {e}. Mantendo stems originais.")
+        return False
+
+    residual = _find_output_by_keyword(outputs, "bass")
+    cleaned  = (
+        _find_output_by_keyword(outputs, "other")
+        or _find_output_by_keyword(outputs, "instrumental")
+    )
+
+    if not residual or not residual.exists():
+        print("  -> Nenhum baixo residual gerado.")
+        return False
+
+    if not _sum_audio_files(bass_file, residual, bass_file, DEMUCS_SR):
+        return False
+    print("  -> Baixo residual somado ao 'bass.wav'.")
+
+    if cleaned and cleaned.exists():
+        _safe_unlink(other_file)
+        cleaned.replace(other_file)
+        print("  -> 'other.wav' limpo.")
+
+    _safe_unlink(residual)
+    return True
+
+def pipeline_exec(path: Path, output_path: Path) -> bool:
+    output_path.mkdir(parents=True, exist_ok=True)
+    
+    try:
+        vocals, instrumental = isolate_vocals(path, output_path)
+    except Exception as e:
+        print(f"Falha na Etapa 1: {e}")
+        
+        return False
+
+    if not vocals or not vocals.exists():
+        print("Vocal da Etapa 1 não encontrado. Abortando.")
+        return False
+    
+    if not instrumental or not instrumental.exists():
+        print("Instrumental da Etapa 1 não encontrado. Abortando.")
+        return False
+    
+    vocal_backup = output_path / "_vocals_stage1.wav"
+    vocals.replace(vocal_backup)
+    
+    try:
+        split_instrumental(instrumental, output_path)
+    except Exception as e:
+        print(f"Falha na Etapa 2: {e}")
+        
+        if vocal_backup.exists():
+            vocal_backup.replace(output_path / "vocals.wav")
+            
+        return False
+    
+    _safe_unlink(output_path / "vocals.wav")
+    vocal_backup.replace(output_path / "vocals.wav")
+
+    _safe_unlink(instrumental)
+
+    print("\nProcessamento concluído.")
+    return True
 
 def main() -> None:
     files = list_musics()
@@ -325,10 +523,13 @@ def main() -> None:
             reprocess = True
 
         if reprocess:
-            success = separate_stems_onnx(music_choosen, output_path)
+            success = pipeline_exec(music_choosen, output_path)
             if not success:
                 print("Falha na separação")
                 return
+
+            stage_recover_bass_from_other(output_path)
+            apply_filters(output_path)
         else:
             print("Usando stems existentes.")
 
@@ -342,8 +543,13 @@ def main() -> None:
         else:
             print("Nenhum stem selecionado.")
     else:
-        ask_to_play(y, sr, title=music_choosen.name)
+        #ask_to_play(y, sr, title=music_choosen.name)
+        print("")
     
 if __name__ == "__main__":
+    startTime = datetime.now()
     main()
+    endTime = datetime.now()
+    
+    print("Tempo de execução = ", endTime - startTime)
     
